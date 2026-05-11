@@ -1,0 +1,112 @@
+import os
+import pandas as pd
+import streamlit as st
+import matplotlib.pyplot as plt
+
+st.set_page_config(page_title="Excel mérési adatelemző", layout="wide")
+
+st.title("Excel mérési adatelemző")
+st.write("Sheet = állat azonosítója. 1. oszlop = dátum/idő. F és G oszlop = mérési adatok.")
+
+uploaded_file = st.file_uploader("Excel fájl feltöltése", type=["xlsx", "xls"])
+
+g_min = st.number_input("G oszlop minimum reális érték", value=0.0)
+g_max = st.number_input("G oszlop maximum reális érték", value=0.8)
+habituation_min = st.number_input("Hozzászoktatási szakasz hossza percben", value=10)
+measurement_min = st.number_input("Mérési szakasz hossza percben", value=10)
+
+if uploaded_file:
+    xls = pd.ExcelFile(uploaded_file)
+    all_results = []
+
+    for sheet in xls.sheet_names:
+        df = pd.read_excel(uploaded_file, sheet_name=sheet)
+
+        if df.shape[1] < 7:
+            st.warning(f"{sheet}: nincs legalább 7 oszlop, kihagyva.")
+            continue
+
+        time_col = df.columns[0]
+        f_col = df.columns[5]
+        g_col = df.columns[6]
+
+        df = df[[time_col, f_col, g_col]].copy()
+        df.columns = ["datetime", "F", "G"]
+
+        df["datetime"] = pd.to_datetime(df["datetime"], errors="coerce")
+        df["F"] = pd.to_numeric(df["F"], errors="coerce")
+        df["G"] = pd.to_numeric(df["G"], errors="coerce")
+
+        df = df.dropna(subset=["datetime"])
+        df = df[(df["G"] >= g_min) & (df["G"] <= g_max)]
+
+        if df.empty:
+            st.warning(f"{sheet}: nincs értékelhető adat.")
+            continue
+
+        start_time = df["datetime"].min()
+        phase1_end = start_time + pd.Timedelta(minutes=habituation_min)
+        phase2_end = phase1_end + pd.Timedelta(minutes=measurement_min)
+
+        df["szakasz"] = "egyéb"
+        df.loc[(df["datetime"] >= start_time) & (df["datetime"] < phase1_end), "szakasz"] = "hozzászoktatás"
+        df.loc[(df["datetime"] >= phase1_end) & (df["datetime"] < phase2_end), "szakasz"] = "mérés"
+
+        filtered = df[df["szakasz"].isin(["hozzászoktatás", "mérés"])]
+
+        summary = (
+            filtered
+            .groupby("szakasz")
+            .agg(
+                F_atlag=("F", "mean"),
+                F_szoras=("F", "std"),
+                G_atlag=("G", "mean"),
+                G_szoras=("G", "std"),
+                darab=("G", "count"),
+            )
+            .reset_index()
+        )
+
+        summary.insert(0, "allat_azonosito", sheet)
+        summary.insert(1, "kezdes", start_time)
+        summary.insert(2, "meres_kezdete", phase1_end)
+
+        all_results.append(summary)
+
+        with st.expander(f"Állat: {sheet}", expanded=False):
+            st.subheader("Tisztított adatok")
+            st.dataframe(filtered)
+
+            st.subheader("Statisztika")
+            st.dataframe(summary)
+
+            fig, ax = plt.subplots()
+            ax.plot(filtered["datetime"], filtered["G"])
+            ax.axvline(phase1_end, linestyle="--")
+            ax.set_title(f"{sheet} - G oszlop időbeli alakulása")
+            ax.set_xlabel("Idő")
+            ax.set_ylabel("G érték")
+            st.pyplot(fig)
+
+    if all_results:
+        result_df = pd.concat(all_results, ignore_index=True)
+
+        st.header("Összesített eredmény")
+        st.dataframe(result_df)
+
+        csv = result_df.to_csv(index=False).encode("utf-8")
+        st.download_button(
+            "Eredmény letöltése CSV-ként",
+            csv,
+            "meresi_eredmenyek.csv",
+            "text/csv"
+        )
+
+        st.header("Átlagok ábrázolása")
+
+        fig, ax = plt.subplots()
+        plot_df = result_df.pivot(index="allat_azonosito", columns="szakasz", values="G_atlag")
+        plot_df.plot(kind="bar", ax=ax)
+        ax.set_ylabel("G átlag")
+        ax.set_title("G oszlop átlagai állatonként és szakaszonként")
+        st.pyplot(fig)
